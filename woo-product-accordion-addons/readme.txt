@@ -4,7 +4,7 @@ Tags: woocommerce, product add-ons, cart
 Requires at least: 6.4
 Tested up to: 6.8
 Requires PHP: 7.4
-Stable tag: 1.7.7
+Stable tag: 1.7.8
 License: GPLv2 or later
 
 Add optional WooCommerce products to a parent product. Add-ons are displayed above the main Add to Cart button as clean, minimalist accordions, allowing customers to select related hire items, upgrades or extras without leaving the page.
@@ -44,3 +44,7 @@ The plugin uses WooCommerce's normal cart actions. If your shop redirects to car
 * Simple and variable products can be used as add-ons. Grouped and external products are not supported.
 * The main product retains its normal chosen quantity. Each selected add-on is always quantity 1.
 * Add-on IDs and chosen variations are validated server-side against the options saved on the parent product. The plugin uses WordPress nonces, stock and purchasability checks before adding anything to cart.
+
+== Updates ==
+
+GitHub release checks are cached for 30 minutes, including failed checks. On the Plugins page, use Check for updates under this plugin to bypass the cache and see the result immediately. The release must include an installable ZIP.

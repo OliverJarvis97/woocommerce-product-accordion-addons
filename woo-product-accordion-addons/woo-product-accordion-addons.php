@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WooCommerce Product Accordion Add-ons
  * Description: Select WooCommerce products as optional add-ons. They appear as compact accordions above the main Add to Cart button and are only added when that main product is submitted.
- * Version: 1.7.7
+ * Version: 1.7.8
  * Author: Globe2
  * Update URI: https://github.com/OliverJarvis97/woocommerce-product-accordion-addons
  * Requires Plugins: woocommerce
@@ -23,6 +23,7 @@ final class G2_WC_Product_Accordion_Addons {
 	const PARENT_KEY = 'g2_wc_addon_parent_key';
 	const PRICE_KEY = 'g2_wc_addon_price_rule';
 	const GITHUB_REPOSITORY = 'OliverJarvis97/woocommerce-product-accordion-addons';
+	const RELEASE_CACHE_KEY = 'g2_wc_addons_github_release';
 
 	public function __construct() {
 		add_action( 'before_woocommerce_init', array( $this, 'declare_compatibility' ) );
@@ -41,6 +42,11 @@ final class G2_WC_Product_Accordion_Addons {
 		add_action( 'wp_enqueue_scripts', array( $this, 'enqueue_assets' ) );
 		add_filter( 'site_transient_update_plugins', array( $this, 'check_for_updates' ) );
 		add_filter( 'plugins_api', array( $this, 'plugin_information' ), 20, 3 );
+		add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), array( $this, 'update_check_link' ) );
+		add_filter( 'network_admin_plugin_action_links_' . plugin_basename( __FILE__ ), array( $this, 'update_check_link' ) );
+		add_action( 'admin_post_g2_wc_addons_check_update', array( $this, 'manual_update_check' ) );
+		add_action( 'admin_notices', array( $this, 'update_check_notice' ) );
+		add_action( 'network_admin_notices', array( $this, 'update_check_notice' ) );
 	}
 
 	public function declare_compatibility() {
@@ -49,18 +55,87 @@ final class G2_WC_Product_Accordion_Addons {
 		}
 	}
 
-	private function github_release() {
+	private function github_release( $force = false ) {
+		$cached = get_site_transient( self::RELEASE_CACHE_KEY );
+		if ( ! $force && is_array( $cached ) && isset( $cached['status'] ) ) {
+			return 'ok' === $cached['status'] ? $cached['release'] : new WP_Error( 'g2_github_error', $cached['message'] );
+		}
+
 		$response = wp_remote_get( 'https://api.github.com/repos/' . self::GITHUB_REPOSITORY . '/releases/latest', array( 'timeout' => 10, 'headers' => array( 'Accept' => 'application/vnd.github+json', 'User-Agent' => 'WordPress/' . get_bloginfo( 'version' ) . '; ' . home_url( '/' ) ) ) );
-		$release = array();
-		if ( ! is_wp_error( $response ) && 200 === wp_remote_retrieve_response_code( $response ) ) {
+		if ( is_wp_error( $response ) ) {
+			$result = new WP_Error( 'g2_github_error', sprintf( __( 'GitHub request failed: %s', 'wc-product-accordion-addons' ), $response->get_error_message() ) );
+		} else {
+			$status = wp_remote_retrieve_response_code( $response );
 			$decoded = json_decode( wp_remote_retrieve_body( $response ), true );
-			if ( is_array( $decoded ) && ! empty( $decoded['tag_name'] ) && ! empty( $decoded['assets'] ) ) {
-				foreach ( $decoded['assets'] as $asset ) {
-					if ( ! empty( $asset['browser_download_url'] ) && preg_match( '/\.zip$/i', (string) $asset['name'] ) ) { $release = $decoded; break; }
-				}
+			if ( 200 !== $status ) {
+				$result = new WP_Error( 'g2_github_error', sprintf( __( 'GitHub returned HTTP %d. Check the server connection or GitHub API rate limit.', 'wc-product-accordion-addons' ), $status ) );
+			} elseif ( ! is_array( $decoded ) || empty( $decoded['tag_name'] ) || ! $this->release_zip_url( $decoded ) ) {
+				$result = new WP_Error( 'g2_github_error', __( 'The latest GitHub release has no version or downloadable ZIP.', 'wc-product-accordion-addons' ) );
+			} else {
+				$result = $decoded;
 			}
 		}
-		return $release;
+
+		$entry = is_wp_error( $result )
+			? array( 'status' => 'error', 'message' => $result->get_error_message() )
+			: array( 'status' => 'ok', 'release' => $result );
+		set_site_transient( self::RELEASE_CACHE_KEY, $entry, 30 * MINUTE_IN_SECONDS );
+		return $result;
+	}
+
+	private function release_zip_url( $release ) {
+		foreach ( (array) ( $release['assets'] ?? array() ) as $asset ) {
+			if ( ! empty( $asset['name'] ) && ! empty( $asset['browser_download_url'] ) && preg_match( '/\\.zip$/i', (string) $asset['name'] ) ) {
+				return esc_url_raw( $asset['browser_download_url'] );
+			}
+		}
+		return '';
+	}
+
+	public function update_check_link( $links ) {
+		if ( current_user_can( 'update_plugins' ) ) {
+			$url = add_query_arg( array( 'action' => 'g2_wc_addons_check_update', 'network' => is_network_admin() ? '1' : '0' ), admin_url( 'admin-post.php' ) );
+			$url = wp_nonce_url( $url, 'g2_wc_addons_check_update' );
+			$links['g2_check_update'] = '<a href="' . esc_url( $url ) . '">' . esc_html__( 'Check for updates', 'wc-product-accordion-addons' ) . '</a>';
+		}
+		return $links;
+	}
+
+	public function manual_update_check() {
+		if ( ! current_user_can( 'update_plugins' ) ) { wp_die( esc_html__( 'You cannot check plugin updates.', 'wc-product-accordion-addons' ) ); }
+		check_admin_referer( 'g2_wc_addons_check_update' );
+		$release = $this->github_release( true );
+		if ( is_wp_error( $release ) ) {
+			$notice = array( 'type' => 'error', 'message' => $release->get_error_message() );
+		} else {
+			$plugin_file = plugin_basename( __FILE__ );
+			$data = get_file_data( __FILE__, array( 'version' => 'Version' ) );
+			$current = $data['version'];
+			$transient = get_site_transient( 'update_plugins' );
+			if ( ! is_object( $transient ) ) { $transient = new stdClass(); }
+			if ( ! isset( $transient->checked ) || ! is_array( $transient->checked ) ) { $transient->checked = array(); }
+			if ( ! isset( $transient->response ) || ! is_array( $transient->response ) ) { $transient->response = array(); }
+			$transient->checked[ $plugin_file ] = $current;
+			$transient = $this->check_for_updates( $transient );
+			set_site_transient( 'update_plugins', $transient );
+			$version = ltrim( (string) $release['tag_name'], 'vV' );
+			$notice = version_compare( $version, $current, '>' )
+				? array( 'type' => 'success', 'message' => sprintf( __( 'An update is available: version %s.', 'wc-product-accordion-addons' ), $version ) )
+				: array( 'type' => 'success', 'message' => sprintf( __( 'The plugin is up to date. Installed: %1$s; latest release: %2$s.', 'wc-product-accordion-addons' ), $current, $version ) );
+		}
+		set_transient( 'g2_wc_addons_notice_' . get_current_user_id(), $notice, MINUTE_IN_SECONDS );
+		$network = is_multisite() && current_user_can( 'manage_network_plugins' ) && isset( $_GET['network'] ) && '1' === $_GET['network'];
+		wp_safe_redirect( $network ? network_admin_url( 'plugins.php' ) : admin_url( 'plugins.php' ) );
+		exit;
+	}
+
+	public function update_check_notice() {
+		$key = 'g2_wc_addons_notice_' . get_current_user_id();
+		$notice = get_transient( $key );
+		if ( ! is_array( $notice ) || empty( $notice['message'] ) ) { return; }
+		delete_transient( $key );
+		$type = 'error' === $notice['type'] ? 'error' : 'success';
+		echo '<div class="notice notice-' . esc_attr( $type ) . ' is-dismissible"><p>' . esc_html( $notice['message'] ) . '</p></div>';
 	}
 
 	public function check_for_updates( $transient ) {
@@ -68,19 +143,18 @@ final class G2_WC_Product_Accordion_Addons {
 		$plugin_file = plugin_basename( __FILE__ );
 		$current_version = isset( $transient->checked[ $plugin_file ] ) ? $transient->checked[ $plugin_file ] : '1.6.3';
 		$release = $this->github_release();
-		if ( empty( $release['tag_name'] ) ) { return $transient; }
+		if ( is_wp_error( $release ) || empty( $release['tag_name'] ) ) { return $transient; }
 		$version = ltrim( (string) $release['tag_name'], 'vV' );
-		$package = '';
-		foreach ( $release['assets'] as $asset ) { if ( ! empty( $asset['browser_download_url'] ) && preg_match( '/\.zip$/i', (string) $asset['name'] ) ) { $package = esc_url_raw( $asset['browser_download_url'] ); break; } }
-		if ( $package && version_compare( $version, $current_version, '>' ) ) { $transient->response[ $plugin_file ] = (object) array( 'slug' => 'woo-product-accordion-addons', 'plugin' => $plugin_file, 'new_version' => $version, 'url' => 'https://github.com/' . self::GITHUB_REPOSITORY, 'package' => $package ); }
+		$package = $this->release_zip_url( $release );
+		if ( $package && version_compare( $version, $current_version, '>' ) ) { $transient->response[ $plugin_file ] = (object) array( 'slug' => 'woo-product-accordion-addons', 'plugin' => $plugin_file, 'new_version' => $version, 'url' => 'https://github.com/' . self::GITHUB_REPOSITORY, 'package' => $package ); } else { unset( $transient->response[ $plugin_file ] ); }
 		return $transient;
 	}
 
 	public function plugin_information( $result, $action, $args ) {
 		if ( 'plugin_information' !== $action || empty( $args->slug ) || 'woo-product-accordion-addons' !== $args->slug ) { return $result; }
 		$release = $this->github_release();
-		if ( empty( $release['tag_name'] ) ) { return $result; }
-		return (object) array( 'name' => 'WooCommerce Product Accordion Add-ons', 'slug' => 'woo-product-accordion-addons', 'version' => ltrim( (string) $release['tag_name'], 'vV' ), 'homepage' => 'https://github.com/' . self::GITHUB_REPOSITORY, 'download_link' => ! empty( $release['assets'][0]['browser_download_url'] ) ? esc_url_raw( $release['assets'][0]['browser_download_url'] ) : '', 'sections' => array( 'description' => 'Optional WooCommerce product add-ons displayed as compact accordions.', 'changelog' => ! empty( $release['body'] ) ? wp_kses_post( $release['body'] ) : '' ) );
+		if ( is_wp_error( $release ) || empty( $release['tag_name'] ) ) { return $result; }
+		return (object) array( 'name' => 'WooCommerce Product Accordion Add-ons', 'slug' => 'woo-product-accordion-addons', 'version' => ltrim( (string) $release['tag_name'], 'vV' ), 'homepage' => 'https://github.com/' . self::GITHUB_REPOSITORY, 'download_link' => $this->release_zip_url( $release ), 'sections' => array( 'description' => 'Optional WooCommerce product add-ons displayed as compact accordions.', 'changelog' => ! empty( $release['body'] ) ? wp_kses_post( $release['body'] ) : '' ) );
 	}
 
 	public function add_settings_section( $sections ) {
@@ -189,8 +263,8 @@ final class G2_WC_Product_Accordion_Addons {
 		if ( ! $product instanceof WC_Product || empty( $this->get_valid_addons( $product->get_id() ) ) ) {
 			return;
 		}
-		wp_enqueue_style( 'g2-wc-product-accordion-addons', plugin_dir_url( __FILE__ ) . 'assets/css/frontend.css', array(), '1.7.7' );
-		wp_enqueue_script( 'g2-wc-product-accordion-addons', plugin_dir_url( __FILE__ ) . 'assets/js/frontend.js', array(), '1.7.7', true );
+		wp_enqueue_style( 'g2-wc-product-accordion-addons', plugin_dir_url( __FILE__ ) . 'assets/css/frontend.css', array(), '1.7.8' );
+		wp_enqueue_script( 'g2-wc-product-accordion-addons', plugin_dir_url( __FILE__ ) . 'assets/js/frontend.js', array(), '1.7.8', true );
 	}
 
 	public function render_addons() {
